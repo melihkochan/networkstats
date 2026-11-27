@@ -1,0 +1,13 @@
+# Dependencies
+node_modules/
+
+# Production build (rebuilt automatically by start.bat or npm run build)
+dist/
+
+# Local user data, encrypted modem credentials, scan & speed history (NEVER commit!)
+server/data/
+*.log
+.env
+.env.local
+.DS_Store
+Thumbs.db
