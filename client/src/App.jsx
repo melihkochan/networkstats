@@ -13,9 +13,20 @@ import {
   Shield,
   CheckCircle2,
   AlertTriangle,
+  Download,
+  Cloud,
   X
 } from 'lucide-react';
-import { apiRequest, createTelemetrySocket } from './api.js';
+import { apiRequest, createTelemetrySocket, probeLocalAgent, getApiOrigin } from './api.js';
+import {
+  runBrowserSpeedTest,
+  runBrowserRegionScan,
+  sampleBrowserPing,
+  loadWebSpeedHistory,
+  getBrowserSystemSummary,
+  buildBrowserDiagnostics,
+  answerBrowserQuestion
+} from './webEngine.js';
 import OverviewPage from './pages/OverviewPage.jsx';
 import WifiSpectrumPage from './pages/WifiSpectrumPage.jsx';
 import ModemControlPage from './pages/ModemControlPage.jsx';
@@ -25,21 +36,48 @@ import DevicesPage from './pages/DevicesPage.jsx';
 import ProcessesPage from './pages/ProcessesPage.jsx';
 import OptimizerPage from './pages/OptimizerPage.jsx';
 import AssistantPage from './pages/AssistantPage.jsx';
+import LocalAgentGate from './components/LocalAgentGate.jsx';
 
 const NAV_ITEMS = [
-  { id: 'overview', label: 'Genel Bakış', icon: LayoutDashboard },
-  { id: 'region', label: 'Bölge & Radar', icon: Globe2 },
-  { id: 'wifi', label: 'Wi-Fi Spektrum', icon: Radio },
-  { id: 'modem', label: 'Modem & Port', icon: Router },
-  { id: 'speed', label: 'Hız & Darboğaz', icon: Gauge },
-  { id: 'devices', label: 'Bağlı Cihazlar', icon: Laptop },
-  { id: 'processes', label: 'Uygulamalar', icon: Activity },
-  { id: 'optimizer', label: 'Optimizasyon', icon: Zap },
-  { id: 'assistant', label: 'Ağ Doktoru', icon: Sparkles }
+  { id: 'overview', label: 'Genel Bakış', icon: LayoutDashboard, webReady: true },
+  { id: 'region', label: 'Bölge & Radar', icon: Globe2, webReady: true },
+  { id: 'speed', label: 'Hız & Darboğaz', icon: Gauge, webReady: true },
+  { id: 'wifi', label: 'Wi-Fi Spektrum', icon: Radio, webReady: false },
+  { id: 'modem', label: 'Modem & Port', icon: Router, webReady: false },
+  { id: 'devices', label: 'Bağlı Cihazlar', icon: Laptop, webReady: false },
+  { id: 'processes', label: 'Uygulamalar', icon: Activity, webReady: false },
+  { id: 'optimizer', label: 'Optimizasyon', icon: Zap, webReady: false },
+  { id: 'assistant', label: 'Ağ Doktoru', icon: Sparkles, webReady: true }
 ];
+
+const LOCAL_GATE_META = {
+  wifi: {
+    featureName: 'Wi-Fi Spektrum & Komşu Kanal Haritası',
+    description: 'Çevredeki 2.4 GHz / 5 GHz komşu ağları tarayıp en temiz kanalı bulmak için Windows kablosuz kartına erişim gerekir.'
+  },
+  modem: {
+    featureName: 'Modem Otomatik Algılama, Arayüz Girişi & UPnP Port Yönetimi',
+    description: 'Ev ağındaki modeminize (192.168.1.1) doğrudan bağlanıp hat değerlerini çekmek ve tek tık port açmak için yerel ağ erişimi gerekir.'
+  },
+  devices: {
+    featureName: 'Ev Ağındaki Cihazlar (LAN Haritası)',
+    description: 'Ağınızdaki tüm cihazları (IP, MAC, üretici marka, yabancı cihaz tespiti) taramak için yerel ARP/Ping erişimi gerekir.'
+  },
+  processes: {
+    featureName: 'Bilgisayardaki Canlı Uygulama Trafiği',
+    description: 'Hangi .exe uygulamasının internete kaç bağlantı açtığını görmek için Windows işletim sistemi erişimi gerekir.'
+  },
+  optimizer: {
+    featureName: 'Tek Tık Windows DNS / MTU / TCP Optimizasyonu',
+    description: 'DNS sunucularını değiştirmek, optimal MTU bulmak ve TCP yığınını optimize etmek için yerel Windows yetkisi gerekir.'
+  }
+};
 
 export default function App() {
   const [tab, setTab] = useState('overview');
+  const [runtimeMode, setRuntimeMode] = useState('checking'); // 'checking' | 'local' | 'bridge' | 'cloud'
+  const [agentChecking, setAgentChecking] = useState(false);
+
   const [appState, setAppState] = useState({
     system: null,
     wifi: null,
@@ -69,6 +107,8 @@ export default function App() {
   const [loadingMap, setLoadingMap] = useState({});
   const [toast, setToast] = useState(null);
 
+  const isLocalReady = runtimeMode === 'local' || runtimeMode === 'bridge';
+
   const notify = useCallback((type, message) => {
     setToast({ type, message, id: Date.now() });
     setTimeout(() => {
@@ -76,7 +116,7 @@ export default function App() {
     }, 5000);
   }, []);
 
-  const loadInitialState = useCallback(async () => {
+  const loadLocalState = useCallback(async () => {
     const data = await apiRequest('/api/state');
     if (data && !data.error) {
       setAppState((prev) => ({ ...prev, ...data }));
@@ -85,30 +125,110 @@ export default function App() {
     }
   }, []);
 
-  useEffect(() => {
-    loadInitialState();
-    const disconnect = createTelemetrySocket((msg) => {
-      if (msg.type === 'init') {
-        if (Array.isArray(msg.payload?.trafficHistory)) setTrafficHistory(msg.payload.trafficHistory);
-        if (Array.isArray(msg.payload?.pingHistory)) setPingHistory(msg.payload.pingHistory);
-      } else if (msg.type === 'traffic' && msg.payload) {
-        setTrafficHistory((prev) => [...prev.slice(-59), msg.payload]);
-      } else if (msg.type === 'ping' && msg.payload) {
-        setPingHistory((prev) => [...prev.slice(-59), msg.payload]);
-      } else if (msg.type === 'scan_progress') {
-        setScanProgress(msg.payload);
-      } else if (msg.type === 'speedtest_progress') {
-        setSpeedProgress(msg.payload);
+  const initRuntime = useCallback(
+    async (silent = false) => {
+      if (!silent) setAgentChecking(true);
+      try {
+        const res = await probeLocalAgent();
+        setRuntimeMode((prev) => {
+          if (prev === 'cloud' && res.connected) {
+            notify('success', 'Yerel Ajan algılandı! Tüm 9 sekme Tam Mod olarak açıldı.');
+          }
+          return res.mode;
+        });
+
+        if (res.connected) {
+          await loadLocalState();
+        } else {
+          // Initialize Cloud / Web Mode cleanly with browser info & saved web history
+          const webHist = loadWebSpeedHistory();
+          const latestSpeed = webHist[0] ? { ok: true, ...webHist[0] } : null;
+          setAppState((prev) => ({
+            ...prev,
+            system: prev.system || getBrowserSystemSummary(),
+            speedHistory: webHist,
+            speed: prev.speed || latestSpeed,
+            diagnostics: buildBrowserDiagnostics({ speed: prev.speed || latestSpeed, region: prev.region })
+          }));
+        }
+      } finally {
+        if (!silent) setAgentChecking(false);
       }
-    });
-    return disconnect;
-  }, [loadInitialState]);
+    },
+    [loadLocalState, notify]
+  );
+
+  // Boot detection
+  useEffect(() => {
+    initRuntime(false);
+  }, [initRuntime]);
+
+  // Connect WebSocket when local/bridge active; otherwise run live browser ping monitor & auto-poll local agent!
+  useEffect(() => {
+    if (runtimeMode === 'local' || runtimeMode === 'bridge') {
+      const disconnect = createTelemetrySocket((msg) => {
+        if (msg.type === 'init') {
+          if (Array.isArray(msg.payload?.trafficHistory)) setTrafficHistory(msg.payload.trafficHistory);
+          if (Array.isArray(msg.payload?.pingHistory)) setPingHistory(msg.payload.pingHistory);
+        } else if (msg.type === 'traffic' && msg.payload) {
+          setTrafficHistory((prev) => [...prev.slice(-59), msg.payload]);
+        } else if (msg.type === 'ping' && msg.payload) {
+          setPingHistory((prev) => [...prev.slice(-59), msg.payload]);
+        } else if (msg.type === 'scan_progress') {
+          setScanProgress(msg.payload);
+        } else if (msg.type === 'speedtest_progress') {
+          setSpeedProgress(msg.payload);
+        }
+      }, runtimeMode);
+      return disconnect;
+    }
+
+    if (runtimeMode === 'cloud') {
+      // Live browser ping every 3s in Cloud Mode
+      let busy = false;
+      const pingTimer = setInterval(async () => {
+        if (busy || speedRunning) return;
+        busy = true;
+        try {
+          const sample = await sampleBrowserPing();
+          setPingHistory((prev) => [...prev.slice(-59), sample]);
+        } catch {}
+        busy = false;
+      }, 3000);
+
+      // Silently check every 6s if user launched the local agent!
+      const agentPoll = setInterval(() => {
+        initRuntime(true);
+      }, 6000);
+
+      return () => {
+        clearInterval(pingTimer);
+        clearInterval(agentPoll);
+      };
+    }
+  }, [runtimeMode, speedRunning, initRuntime]);
 
   const setBusy = (key, val) => setLoadingMap((m) => ({ ...m, [key]: val }));
 
   const handleFullScan = async () => {
     setFullScanRunning(true);
-    setScanProgress({ percent: 5, message: 'Tam ağ analizi başlatılıyor...' });
+    if (!isLocalReady) {
+      // Cloud Mode Full Scan: Region + 8-Server Radar + Diagnostics!
+      setScanProgress({ percent: 20, message: 'Web Modu: ISS, konum ve 8 sunucu ping radarı ölçülüyor...' });
+      try {
+        const region = await runBrowserRegionScan(appState.speed, 100);
+        const diagnostics = buildBrowserDiagnostics({ speed: appState.speed, region });
+        setAppState((p) => ({ ...p, region, diagnostics }));
+        setScanProgress({ percent: 100, message: 'Web taraması tamamlandı!' });
+        notify('success', `Web taraması bitti (${region.geo?.isp || 'ISS'}) — Hız testi için Hız & Darboğaz sekmesine geçebilirsiniz!`);
+      } finally {
+        setFullScanRunning(false);
+        setTimeout(() => setScanProgress(null), 1400);
+      }
+      return;
+    }
+
+    setScanProgress({ percent: 5, message: 'Kochan NetPulse tam ağ analizi başlatılıyor...' });
     try {
       const res = await apiRequest('/api/scan/full', { method: 'POST' });
       if (res.ok) {
@@ -175,6 +295,20 @@ export default function App() {
     setSpeedRunning(true);
     setSpeedProgress({ percent: 2, message: 'Test sunucusuna bağlanılıyor...' });
     try {
+      if (!isLocalReady) {
+        const res = await runBrowserSpeedTest((p) => setSpeedProgress(p));
+        if (res.ok) {
+          setAppState((p) => {
+            const diagnostics = buildBrowserDiagnostics({ speed: res, region: p.region });
+            return { ...p, speed: res, speedHistory: res.speedHistory || p.speedHistory, diagnostics };
+          });
+          notify('success', `Hız Testi Bitti: ↓${res.downloadMbps} Mbps / ↑${res.uploadMbps} Mbps · Bufferbloat: ${res.bufferbloatGrade}`);
+        } else {
+          notify('error', res.error || 'Hız testi başarısız');
+        }
+        return;
+      }
+
       const res = await apiRequest('/api/speedtest', { method: 'POST' });
       if (res.ok) {
         setAppState((p) => ({
@@ -193,6 +327,11 @@ export default function App() {
   };
 
   const handleRunBottleneck = async () => {
+    if (!isLocalReady) {
+      notify('warning', 'Hop-by-hop (tracert) darboğaz testi için Yerel Ajan gerekir — Bölge & Radar sekmesinden sunucu gecikmelerini tarayabilirsiniz.');
+      setTab('region');
+      return;
+    }
     setBusy('bottleneck', true);
     try {
       const res = await apiRequest('/api/bottleneck', { method: 'POST' });
@@ -208,6 +347,17 @@ export default function App() {
   const handleScanRegion = async (targetPackageMbps = 100) => {
     setBusy('region', true);
     try {
+      if (!isLocalReady) {
+        const region = await runBrowserRegionScan(appState.speed, targetPackageMbps);
+        setAppState((p) => ({
+          ...p,
+          region,
+          diagnostics: buildBrowserDiagnostics({ speed: p.speed, region })
+        }));
+        notify('success', `Bölge Radarı güncellendi (${region.geo?.isp || 'ISS'})`);
+        return;
+      }
+
       const res = await apiRequest('/api/region', {
         method: 'POST',
         body: JSON.stringify({ targetPackageMbps })
@@ -228,9 +378,8 @@ export default function App() {
         method: 'POST',
         body: JSON.stringify({ band, channel })
       });
-      if (res.ok) {
-        notify('success', res.message);
-      } else {
+      if (res.ok) notify('success', res.message);
+      else {
         notify('warning', res.error || 'Önce Modem & Port sekmesinden giriş bilgilerinizi girin.');
         setTab('modem');
       }
@@ -241,10 +390,8 @@ export default function App() {
 
   const handleExecuteFindingAction = async (action) => {
     if (!action) return;
-    if (action.type === 'navigate') {
-      setTab(action.target);
-      return;
-    }
+    if (action.type === 'navigate') { setTab(action.target); return; }
+    if (!isLocalReady) { setTab('modem'); return; }
     if (action.type === 'apply_dns') {
       setBusy('finding', true);
       try {
@@ -253,9 +400,7 @@ export default function App() {
           body: JSON.stringify({ primaryDns: action.primaryDns, secondaryDns: action.secondaryDns })
         });
         notify(res.ok ? 'success' : 'error', res.message || res.error);
-      } finally {
-        setBusy('finding', false);
-      }
+      } finally { setBusy('finding', false); }
       return;
     }
     if (action.type === 'optimize_tcp') {
@@ -264,9 +409,7 @@ export default function App() {
         const res = await apiRequest('/api/optimize/tcp/apply', { method: 'POST' });
         if (res.tcpAudit) setAppState((p) => ({ ...p, tcpAudit: res.tcpAudit }));
         notify(res.ok ? 'success' : 'error', res.message || res.error);
-      } finally {
-        setBusy('finding', false);
-      }
+      } finally { setBusy('finding', false); }
       return;
     }
     if (action.type === 'apply_wifi_channel') {
@@ -274,7 +417,35 @@ export default function App() {
     }
   };
 
+  const handleAskAssistant = async (question) => {
+    if (!isLocalReady) {
+      return { ok: true, ...answerBrowserQuestion(question, appState) };
+    }
+    return apiRequest('/api/assistant/ask', {
+      method: 'POST',
+      body: JSON.stringify({ question })
+    });
+  };
+
+  const handleExportReport = () => {
+    if (isLocalReady) {
+      window.open(`${getApiOrigin()}/api/report/export`, '_blank');
+      return;
+    }
+    const blob = new Blob(
+      [JSON.stringify({ app: 'Kochan NetPulse (Web Modu)', exportedAt: new Date().toISOString(), ...appState }, null, 2)],
+      { type: 'application/json' }
+    );
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `kochan-netpulse-rapor-${Date.now()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const latestTraffic = trafficHistory[trafficHistory.length - 1] || { rxMbps: 0, txMbps: 0 };
+  const latestPing = pingHistory[pingHistory.length - 1];
 
   return (
     <div className="min-h-screen bg-surface-950 bg-grid-pattern text-slate-100 flex flex-col lg:flex-row">
@@ -299,6 +470,7 @@ export default function App() {
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
+            const lockedInCloud = !isLocalReady && !item.webReady;
             return (
               <button
                 key={item.id}
@@ -311,7 +483,10 @@ export default function App() {
               >
                 <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-sky-400' : 'text-slate-500'}`} />
                 <span>{item.label}</span>
-                {item.id === 'devices' && appState.lan?.newDeviceCount > 0 && (
+                {lockedInCloud && (
+                  <span className="ml-auto text-[9px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">Ajan</span>
+                )}
+                {!lockedInCloud && item.id === 'devices' && appState.lan?.newDeviceCount > 0 && (
                   <span className="ml-auto px-1.5 py-0.5 rounded-full bg-rose-500/20 text-rose-300 font-mono text-[10px]">
                     {appState.lan.newDeviceCount}
                   </span>
@@ -321,22 +496,41 @@ export default function App() {
           })}
         </nav>
 
-        {/* Bottom System Status Card */}
+        {/* Bottom Runtime Mode Status Card */}
         <div className="hidden lg:block p-4 border-t border-slate-800/80 space-y-2 text-[11px]">
           <div className="flex items-center justify-between">
-            <span className="text-slate-400">Yetki Modu</span>
-            <span className={`font-mono px-2 py-0.5 rounded ${appState.system?.isAdmin ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-800 text-slate-300'}`}>
-              {appState.system?.isAdmin ? 'Yönetici' : 'Standart (UAC)'}
+            <span className="text-slate-400">Çalışma Modu</span>
+            <span
+              className={`font-mono px-2 py-0.5 rounded ${
+                isLocalReady
+                  ? 'bg-emerald-500/15 text-emerald-300'
+                  : 'bg-sky-500/15 text-sky-300'
+              }`}
+            >
+              {runtimeMode === 'bridge' ? 'Tam Mod (Köprü)' : runtimeMode === 'local' ? 'Tam Mod (Yerel)' : 'Web Modu'}
             </span>
           </div>
-          <div className="flex items-center justify-between">
-            <span className="text-slate-400">Yerel IP</span>
-            <span className="font-mono text-slate-200">{appState.system?.primary?.ipv4?.[0] || '-'}</span>
-          </div>
-          <div className="flex items-center justify-between">
-            <span className="text-slate-400">Modem IP</span>
-            <span className="font-mono text-sky-300">{appState.system?.primary?.gateways?.[0] || '-'}</span>
-          </div>
+          {isLocalReady ? (
+            <>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Yerel IP</span>
+                <span className="font-mono text-slate-200">{appState.system?.primary?.ipv4?.[0] || '-'}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Modem IP</span>
+                <span className="font-mono text-sky-300">{appState.system?.primary?.gateways?.[0] || '-'}</span>
+              </div>
+            </>
+          ) : (
+            <a
+              href="/Kochan-NetPulse-Ajan.bat"
+              download="Kochan-NetPulse-Ajan.bat"
+              className="mt-1 w-full py-2 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/30 text-sky-300 font-semibold flex items-center justify-center gap-1.5 transition"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Tam Mod Ajanı İndir
+            </a>
+          )}
         </div>
       </aside>
 
@@ -344,28 +538,52 @@ export default function App() {
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Live Header */}
         <header className="sticky top-0 z-20 bg-surface-950/85 backdrop-blur-md border-b border-slate-800/80 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3 text-xs">
-            <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800 font-mono">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-              <span className="text-sky-400">↓ {latestTraffic.rxMbps} Mbps</span>
-              <span className="text-slate-600">|</span>
-              <span className="text-purple-400">↑ {latestTraffic.txMbps} Mbps</span>
-            </div>
-            {appState.modem && (
+          <div className="flex items-center gap-2.5 text-xs">
+            {isLocalReady ? (
+              <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800 font-mono">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                <span className="text-sky-400">↓ {latestTraffic.rxMbps} Mbps</span>
+                <span className="text-slate-600">|</span>
+                <span className="text-purple-400">↑ {latestTraffic.txMbps} Mbps</span>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900/90 border border-sky-500/30 font-mono">
+                <Cloud className="w-3.5 h-3.5 text-sky-400" />
+                <span className="text-sky-300">Web Modu</span>
+                {latestPing?.internetMs != null && (
+                  <>
+                    <span className="text-slate-600">|</span>
+                    <span className="text-amber-300">Ping {latestPing.internetMs} ms</span>
+                  </>
+                )}
+              </div>
+            )}
+
+            {isLocalReady && appState.modem && (
               <button
                 onClick={() => setTab('modem')}
                 className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-800 text-slate-300 transition"
               >
                 <Router className="w-3.5 h-3.5 text-indigo-400" />
-                <span>{appState.modem.brand}</span>
+                <span>{appState.modem.brand} {appState.modem.model}</span>
               </button>
             )}
           </div>
 
           <div className="flex items-center gap-2.5">
-            {appState.system && !appState.system.isAdmin && (
+            {!isLocalReady && (
+              <a
+                href="/Kochan-NetPulse-Ajan.bat"
+                download="Kochan-NetPulse-Ajan.bat"
+                className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-sky-500/35 text-xs font-medium text-sky-300 transition"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Tam Mod (Ajan İndir)
+              </a>
+            )}
+            {isLocalReady && appState.system && !appState.system.isAdmin && (
               <span
-                title="DNS/MTU değişikliklerinde Windows UAC onayı otomatik sorulur veya start-admin.bat ile açabilirsiniz."
+                title="DNS/MTU değişikliklerinde Windows UAC onayı otomatik sorulur."
                 className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-[11px] text-slate-400"
               >
                 <Shield className="w-3.5 h-3.5 text-sky-400" /> UAC Destekli
@@ -377,7 +595,7 @@ export default function App() {
               className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-60 text-slate-950 font-semibold text-xs flex items-center gap-2 transition shadow-glow"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${fullScanRunning ? 'animate-spin' : ''}`} />
-              {fullScanRunning ? 'Tam Tarama Sürüyor...' : 'Tam Ağ Taraması'}
+              {fullScanRunning ? 'Taranıyor...' : isLocalReady ? 'Tam Ağ Taraması' : 'Ağımı Tara'}
             </button>
           </div>
         </header>
@@ -400,7 +618,7 @@ export default function App() {
 
         {/* Toast Notification */}
         {toast && (
-          <div className="fixed bottom-5 right-5 z-50 max-w-md animate-fade-in">
+          <div className="fixed bottom-5 right-5 z-50 max-w-md">
             <div
               className={`rounded-2xl border px-4 py-3 shadow-2xl flex items-start gap-3 text-xs backdrop-blur-md ${
                 toast.type === 'success'
@@ -447,27 +665,6 @@ export default function App() {
               onNavigate={setTab}
             />
           )}
-          {tab === 'wifi' && (
-            <WifiSpectrumPage
-              wifi={appState.wifi}
-              onRefresh={handleRefreshWifi}
-              loading={Boolean(loadingMap.wifi)}
-              onApplyChannel={handleApplyChannelQuick}
-              onNavigate={setTab}
-            />
-          )}
-          {tab === 'modem' && (
-            <ModemControlPage
-              appState={appState}
-              onDetectModem={handleDetectModem}
-              onModemDataUpdated={(data) =>
-                setAppState((p) => ({ ...p, modemData: data, diagnostics: data.diagnostics || p.diagnostics }))
-              }
-              onUpnpUpdated={(upnp) => setAppState((p) => ({ ...p, upnp }))}
-              onNotify={notify}
-              loading={Boolean(loadingMap.modem)}
-            />
-          )}
           {tab === 'speed' && (
             <SpeedBottleneckPage
               speed={appState.speed}
@@ -480,33 +677,74 @@ export default function App() {
               onRunBottleneck={handleRunBottleneck}
             />
           )}
-          {tab === 'devices' && (
-            <DevicesPage
-              lan={appState.lan}
-              onRefresh={handleRefreshDevices}
-              loading={Boolean(loadingMap.devices)}
-              onNotify={notify}
+
+          {/* Local-Agent-Powered Deep Hardware / LAN / Modem Tabs */}
+          {!isLocalReady && LOCAL_GATE_META[tab] ? (
+            <LocalAgentGate
+              featureName={LOCAL_GATE_META[tab].featureName}
+              description={LOCAL_GATE_META[tab].description}
+              checking={agentChecking}
+              onRecheck={() => initRuntime(false)}
+            />
+          ) : (
+            <>
+              {tab === 'wifi' && (
+                <WifiSpectrumPage
+                  wifi={appState.wifi}
+                  onRefresh={handleRefreshWifi}
+                  loading={Boolean(loadingMap.wifi)}
+                  onApplyChannel={handleApplyChannelQuick}
+                  onNavigate={setTab}
+                />
+              )}
+              {tab === 'modem' && (
+                <ModemControlPage
+                  appState={appState}
+                  onDetectModem={handleDetectModem}
+                  onModemDataUpdated={(data) =>
+                    setAppState((p) => ({ ...p, modemData: data, diagnostics: data.diagnostics || p.diagnostics }))
+                  }
+                  onUpnpUpdated={(upnp) => setAppState((p) => ({ ...p, upnp }))}
+                  onNotify={notify}
+                  loading={Boolean(loadingMap.modem)}
+                />
+              )}
+              {tab === 'devices' && (
+                <DevicesPage
+                  lan={appState.lan}
+                  onRefresh={handleRefreshDevices}
+                  loading={Boolean(loadingMap.devices)}
+                  onNotify={notify}
+                />
+              )}
+              {tab === 'processes' && (
+                <ProcessesPage
+                  processes={appState.processes}
+                  trafficHistory={trafficHistory}
+                  onRefresh={handleRefreshProcesses}
+                  loading={Boolean(loadingMap.processes)}
+                />
+              )}
+              {tab === 'optimizer' && (
+                <OptimizerPage
+                  appState={appState}
+                  onDnsUpdated={(dns, diagnostics) => setAppState((p) => ({ ...p, dns, diagnostics: diagnostics || p.diagnostics }))}
+                  onTcpUpdated={(tcpAudit) => setAppState((p) => ({ ...p, tcpAudit }))}
+                  onMtuUpdated={(mtu) => setAppState((p) => ({ ...p, mtu }))}
+                  onActionLogsUpdated={(actionLogs) => setAppState((p) => ({ ...p, actionLogs }))}
+                  onNotify={notify}
+                />
+              )}
+            </>
+          )}
+
+          {tab === 'assistant' && (
+            <AssistantPage
+              onExecuteFindingAction={handleExecuteFindingAction}
+              onAskQuestion={handleAskAssistant}
+              onExportReport={handleExportReport}
             />
           )}
-          {tab === 'processes' && (
-            <ProcessesPage
-              processes={appState.processes}
-              trafficHistory={trafficHistory}
-              onRefresh={handleRefreshProcesses}
-              loading={Boolean(loadingMap.processes)}
-            />
-          )}
-          {tab === 'optimizer' && (
-            <OptimizerPage
-              appState={appState}
-              onDnsUpdated={(dns, diagnostics) => setAppState((p) => ({ ...p, dns, diagnostics: diagnostics || p.diagnostics }))}
-              onTcpUpdated={(tcpAudit) => setAppState((p) => ({ ...p, tcpAudit }))}
-              onMtuUpdated={(mtu) => setAppState((p) => ({ ...p, mtu }))}
-              onActionLogsUpdated={(actionLogs) => setAppState((p) => ({ ...p, actionLogs }))}
-              onNotify={notify}
-            />
-          )}
-          {tab === 'assistant' && <AssistantPage onExecuteFindingAction={handleExecuteFindingAction} />}
         </main>
       </div>
     </div>

@@ -27,7 +27,7 @@ function renderMarkdownLite(text) {
   });
 }
 
-export default function AssistantPage({ onExecuteFindingAction }) {
+export default function AssistantPage({ onExecuteFindingAction, onAskQuestion, onExportReport }) {
   const [messages, setMessages] = useState([
     {
       role: 'bot',
@@ -44,10 +44,12 @@ export default function AssistantPage({ onExecuteFindingAction }) {
     setMessages((prev) => [...prev, { role: 'user', text }]);
     setThinking(true);
     try {
-      const res = await apiRequest('/api/assistant/ask', {
-        method: 'POST',
-        body: JSON.stringify({ question: text })
-      });
+      const res = onAskQuestion
+        ? await onAskQuestion(text)
+        : await apiRequest('/api/assistant/ask', {
+            method: 'POST',
+            body: JSON.stringify({ question: text })
+          });
       setMessages((prev) => [
         ...prev,
         {
@@ -73,13 +75,13 @@ export default function AssistantPage({ onExecuteFindingAction }) {
             Toplanan tüm canlı ağ telemetrisine dayanarak sorunları Türkçe yorumlar ve doğrudan uygulanabilir çözümler önerir.
           </p>
         </div>
-        <a
-          href="/api/report/export"
+        <button
+          onClick={onExportReport}
           className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-sky-300 flex items-center gap-2 transition"
         >
           <Download className="w-4 h-4" />
           Tam Raporu İndir (JSON)
-        </a>
+        </button>
       </div>
 
       {/* Quick Prompts */}
